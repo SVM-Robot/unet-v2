@@ -10,22 +10,72 @@ from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
 
 from src.lit_datamodule import OilSpillDataModule
 from src.lit_module import OilSpillLitModule
-from src.crop_sampling import CropSamplingConfig, summarize_crops, load_crop_rows, select_training_crops
+from src.crop_sampling import CropSamplingConfig, load_crop_rows, select_training_crops
 from src.wind import WIND_MODES, WIND_NORMS, film_wind_dim, resolve_wind_mode
 
 
+def _metric(metrics, key):
+    value = metrics.get(key, float("nan"))
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 class EpochPrinter(Callback):
+    def __init__(self):
+        self.rows = []
+
     def on_validation_epoch_end(self, trainer, pl_module):
-        m = trainer.callback_metrics
+        logged = getattr(pl_module, "last_val_metrics", {})
+        row = {
+            "epoch": trainer.current_epoch + 1,
+            "train_loss": _metric(trainer.callback_metrics, "train_loss"),
+            "train_dice": _metric(trainer.callback_metrics, "train_dice"),
+            "val_loss": logged.get("val_loss", float("nan")),
+            "val_oil_dice": logged.get("oil_dice", float("nan")),
+            "val_oil_iou": logged.get("oil_iou", float("nan")),
+            "val_oil_precision": logged.get("oil_precision", float("nan")),
+            "val_oil_recall": logged.get("oil_recall", float("nan")),
+            "val_oil_f1": logged.get("oil_f1", float("nan")),
+            "val_lk_area": logged.get("lk_area", float("nan")),
+            "val_no_oil_area": logged.get("no_oil_area", float("nan")),
+            "val_score": logged.get("val_score", float("nan")),
+        }
+        self.rows.append(row)
         print(
-            f"epoch={trainer.current_epoch + 1:03d} "
-            f"train_loss={m.get('train_loss', float('nan')):.4f} "
-            f"train_dice={m.get('train_dice', float('nan')):.4f} "
-            f"val_oil_dice={m.get('val_oil_dice', float('nan')):.4f} "
-            f"val_oil_iou={m.get('val_oil_iou', float('nan')):.4f} "
-            f"val_lk_area={m.get('val_lookalike_predicted_oil_area', float('nan')):.4f} "
-            f"val_no_oil_area={m.get('val_no_oil_predicted_oil_area', float('nan')):.4f} "
-            f"val_score={m.get('val_score', float('nan')):.4f}"
+            f"epoch={row['epoch']:03d} "
+            f"train_loss={row['train_loss']:.4f} "
+            f"train_dice={row['train_dice']:.4f} "
+            f"val_loss={row['val_loss']:.4f} "
+            f"val_oil_dice={row['val_oil_dice']:.4f} "
+            f"val_oil_iou={row['val_oil_iou']:.4f} "
+            f"val_oil_precision={row['val_oil_precision']:.4f} "
+            f"val_oil_recall={row['val_oil_recall']:.4f} "
+            f"val_oil_f1={row['val_oil_f1']:.4f} "
+            f"val_lk_area={row['val_lk_area']:.4f} "
+            f"val_no_oil_area={row['val_no_oil_area']:.4f} "
+            f"val_score={row['val_score']:.4f}"
+        )
+
+    def on_fit_end(self, trainer, pl_module):
+        valid = [row for row in self.rows if row["val_loss"] == row["val_loss"]]
+        if not valid:
+            return
+        best = min(valid, key=lambda row: row["val_loss"])
+        print(
+            f"best epoch={best['epoch']:03d} "
+            f"train_loss={best['train_loss']:.4f} "
+            f"train_dice={best['train_dice']:.4f} "
+            f"val_loss={best['val_loss']:.4f} "
+            f"val_oil_dice={best['val_oil_dice']:.4f} "
+            f"val_oil_iou={best['val_oil_iou']:.4f} "
+            f"val_oil_precision={best['val_oil_precision']:.4f} "
+            f"val_oil_recall={best['val_oil_recall']:.4f} "
+            f"val_oil_f1={best['val_oil_f1']:.4f} "
+            f"val_lk_area={best['val_lk_area']:.4f} "
+            f"val_no_oil_area={best['val_no_oil_area']:.4f} "
+            f"val_score={best['val_score']:.4f}"
         )
 
 def parse_args():
@@ -98,7 +148,12 @@ def main():
         max_positive_crops_per_image=args.max_positive_crops_per_image,
         max_positive_crops_per_scene=args.max_positive_crops_per_scene,
     )
-    print(summarize_crops(select_training_crops(load_crop_rows(args.crop_manifest_csv), sampling)))
+    selected = select_training_crops(load_crop_rows(args.crop_manifest_csv), sampling)
+    print(
+        f"setup crops={len(selected)} "
+        f"lk_cap={args.max_crops_per_lk_image} noil_cap={args.max_crops_per_no_oil_image} "
+        f"seed={args.seed} loss={args.loss} epochs={args.epochs}"
+    )
     accelerator, devices = _resolve_accelerator(args.device)
     wind_mode = resolve_wind_mode(args.wind_mode, args.wind_point_npz, args.wind_grid_npz)
     datamodule = OilSpillDataModule(
@@ -121,11 +176,7 @@ def main():
     datamodule.setup()
 
     wind_dim = film_wind_dim(wind_mode, datamodule.wind_table)
-    if datamodule.wind_table is not None:
-        print(
-            f"Wind {wind_mode} norm={args.wind_norm}: dim={wind_dim} mean={datamodule.wind_table.mean.tolist()} "
-            f"std={datamodule.wind_table.std.tolist()} in_channels={datamodule.in_channels}"
-        )
+    print(f"setup wind={wind_mode} norm={args.wind_norm} dim={wind_dim} in_channels={datamodule.in_channels}")
 
     model = OilSpillLitModule(
         in_channels=datamodule.in_channels,
@@ -145,14 +196,12 @@ def main():
         wind_norm=args.wind_norm,
     )
 
-    print("Using accelerator:", accelerator)
-
     callbacks = [
         ModelCheckpoint(
             dirpath=output_dir,
             filename="best",
-            monitor="val_score",
-            mode="max",
+            monitor="val_loss",
+            mode="min",
             save_top_k=1,
             save_last=True,
             enable_version_counter=False,
@@ -162,8 +211,8 @@ def main():
     if args.early_stopping:
         callbacks.append(
             EarlyStopping(
-                monitor="val_score",
-                mode="max",
+                monitor="val_loss",
+                mode="min",
                 patience=10,
             )
         )
@@ -181,21 +230,11 @@ def main():
         callbacks=callbacks,
         logger=loggers,
         enable_progress_bar=False,
+        enable_model_summary=False,
         num_sanity_val_steps=0,
     )
-    for logger in loggers:
-        if isinstance(logger, TensorBoardLogger):
-            print("TensorBoard logs:", logger.log_dir)
 
     trainer.fit(model, datamodule)
-
-    checkpoint_callback = trainer.checkpoint_callback
-
-    if checkpoint_callback.best_model_path:
-        print(
-            f"Best checkpoint: {checkpoint_callback.best_model_path} "
-            f"(val_score={checkpoint_callback.best_model_score:.4f})."
-        )
 
 
 

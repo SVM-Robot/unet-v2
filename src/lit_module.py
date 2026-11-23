@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from lightning.pytorch import LightningModule
 
 from src.model import UNet4
-from src.utils import dice_score_oil, water_false_positive_rate, predict_full_image, dice_score_from_probs, iou_score_from_probs
+from src.utils import (
+    dice_score_oil,
+    water_false_positive_rate,
+    predict_full_image,
+    dice_score_from_probs,
+    iou_score_from_probs,
+    precision_recall_f1_from_probs,
+)
 from src.wind import WIND_MODES
 
 
@@ -57,6 +65,10 @@ class OilSpillLitModule(LightningModule):
         self.register_buffer("pos_weight", torch.tensor([lwc]))
         self.criterion = nn.BCEWithLogitsLoss(pos_weight=self.pos_weight)
         self._val_oil_dice = []
+        self._val_oil_precision = []
+        self._val_oil_recall = []
+        self._val_oil_f1 = []
+        self._val_loss = []
         self._val_lk_area = []
         self._val_no_oil_area = []
 
@@ -81,6 +93,21 @@ class OilSpillLitModule(LightningModule):
             probs = torch.sigmoid(logits)
             intersection = (probs * y).sum()
             denom = probs.sum() + y.sum()
+            soft_dice = (2.0 * intersection + 1.0) / (denom + 1.0)
+            return 0.5 * bce + 0.5 * (1.0 - soft_dice)
+        raise ValueError(f"Unknown loss_type {self.hparams.loss_type!r}")
+
+    def _loss_from_probs(self, probs: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        probs = probs.to(self.device).clamp(1e-6, 1.0 - 1e-6)
+        target = target.to(self.device).float()
+        bce = F.binary_cross_entropy(probs, target, reduction="none")
+        weights = 1.0 + target * (self.pos_weight.to(dtype=bce.dtype) - 1.0)
+        bce = (bce * weights).mean()
+        if self.hparams.loss_type == "bce":
+            return bce
+        if self.hparams.loss_type == "bce_dice":
+            intersection = (probs * target).sum()
+            denom = probs.sum() + target.sum()
             soft_dice = (2.0 * intersection + 1.0) / (denom + 1.0)
             return 0.5 * bce + 0.5 * (1.0 - soft_dice)
         raise ValueError(f"Unknown loss_type {self.hparams.loss_type!r}")
@@ -118,15 +145,26 @@ class OilSpillLitModule(LightningModule):
         probs, target = self._eval_full_image(image, mask, wind)
         prediction = probs > 0.5
         predicted_area = prediction.float().mean()
+        loss = self._loss_from_probs(probs, target)
+        self.log(f"{split}_loss", loss, on_epoch=True, sync_dist=True, batch_size=1)
+        if split == "val":
+            self._val_loss.append(loss.detach())
         if class_name == "oil":
             if target.sum() <= 0:
                 raise ValueError("Manifest labels an image as oil but its mask is empty")
             dice = dice_score_from_probs(probs, target)
             iou = iou_score_from_probs(probs, target)
+            precision, recall, f1 = precision_recall_f1_from_probs(probs, target)
             self.log(f"{split}_oil_dice", dice, on_epoch=True, sync_dist=True, batch_size=1)
             self.log(f"{split}_oil_iou", iou, on_epoch=True, sync_dist=True, batch_size=1)
+            self.log(f"{split}_oil_precision", precision, on_epoch=True, sync_dist=True, batch_size=1)
+            self.log(f"{split}_oil_recall", recall, on_epoch=True, sync_dist=True, batch_size=1)
+            self.log(f"{split}_oil_f1", f1, on_epoch=True, sync_dist=True, batch_size=1)
             if split == "val":
                 self._val_oil_dice.append(dice.detach())
+                self._val_oil_precision.append(precision.detach())
+                self._val_oil_recall.append(recall.detach())
+                self._val_oil_f1.append(f1.detach())
         elif class_name in {"lookalike", "no_oil"}:
             if target.sum() > 0:
                 raise ValueError(f"Manifest labels {class_name!r} image but its mask contains oil")
@@ -158,27 +196,42 @@ class OilSpillLitModule(LightningModule):
         image, mask, class_name, wind = self._full_image_example(batch)
         self._log_full_image_metrics("val", image, mask, class_name, wind)
 
-    def on_validation_epoch_end(self):
-        oil_dice = (
-            torch.stack(self._val_oil_dice).mean()
-            if self._val_oil_dice
-            else torch.tensor(0.0, device=self.device)
-        )
-        lk_area = (
-            torch.stack(self._val_lk_area).mean()
-            if self._val_lk_area
-            else torch.tensor(0.0, device=self.device)
-        )
-        no_oil_area = (
-            torch.stack(self._val_no_oil_area).mean()
-            if self._val_no_oil_area
-            else torch.tensor(0.0, device=self.device)
-        )
+    def _mean_metric(self, values, empty=0.0):
+        if not values:
+            return torch.tensor(empty, device=self.device)
+        return torch.stack(values).mean()
 
-        val_score = oil_dice - 0.5 * (lk_area + no_oil_area)
+    def on_validation_epoch_end(self):
+        oil_dice = self._mean_metric(self._val_oil_dice)
+        oil_precision = self._mean_metric(self._val_oil_precision)
+        oil_recall = self._mean_metric(self._val_oil_recall)
+        oil_f1 = self._mean_metric(self._val_oil_f1)
+        val_loss = self._mean_metric(self._val_loss, empty=float("inf"))
+        lk_area = self._mean_metric(self._val_lk_area)
+        no_oil_area = self._mean_metric(self._val_no_oil_area)
+
+        val_score = oil_dice - lk_area
+        self.last_val_metrics = {
+            "val_loss": float(val_loss),
+            "oil_dice": float(oil_dice),
+            "oil_iou": float(self.trainer.callback_metrics.get("val_oil_iou", float("nan"))),
+            "oil_precision": float(oil_precision),
+            "oil_recall": float(oil_recall),
+            "oil_f1": float(oil_f1),
+            "lk_area": float(lk_area),
+            "no_oil_area": float(no_oil_area),
+            "val_score": float(val_score),
+        }
         self.log("val_score", val_score, prog_bar=False, sync_dist=True)
+        # self.log() from this hook is visible to the checkpoint one epoch later.
+        self.trainer.callback_metrics["val_loss"] = val_loss.detach()
+        self.trainer.callback_metrics["val_score"] = val_score.detach()
 
         self._val_oil_dice.clear()
+        self._val_oil_precision.clear()
+        self._val_oil_recall.clear()
+        self._val_oil_f1.clear()
+        self._val_loss.clear()
         self._val_lk_area.clear()
         self._val_no_oil_area.clear()
 
@@ -197,7 +250,7 @@ class OilSpillLitModule(LightningModule):
 
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer,
-            mode="max",
+            mode="min",
             factor=0.5,
             patience=3,
         )
@@ -205,6 +258,6 @@ class OilSpillLitModule(LightningModule):
             "optimizer": optimizer,
             "lr_scheduler": {
                 "scheduler": scheduler,
-                "monitor": "val_score",
+                "monitor": "val_loss",
             },
         }

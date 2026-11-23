@@ -109,10 +109,6 @@ class CropManifestDataset(Dataset):
         self.rows = select_training_crops(load_crop_rows(manifest_csv), sampling_config)
         if output_dir is not None:
             save_selected_manifest(self.rows, output_dir, sampling_config, manifest_csv)
-        if self.crop_cache_dir is not None:
-            print(f"Training crops: npy cache {self.crop_cache_dir}")
-        else:
-            print("Training crops: GeoTIFF windows")
 
     def __len__(self) -> int:
         return len(self.rows)

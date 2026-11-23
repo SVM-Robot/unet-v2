@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from src.data import OilSpillDataset, load_manifest_pairs
 from src.lit_module import OilSpillLitModule
-from src.utils import set_seed, dice_score_from_probs, iou_score_from_probs
+from src.utils import set_seed, dice_score_from_probs, iou_score_from_probs, precision_recall_f1_from_probs
 from src.utils import predict_full_image
 from src.wind import FILM_GRID_MODES, open_wind_table
 
@@ -114,18 +114,10 @@ def main():
             ),
         )
 
-    print("=== Test start ===\n")
-    print(f"checkpoint: {checkpoint_path}")
-    print(
-        f"model config: depth={hparams.depth}, base_channels={hparams.base_channels}, "
-        f"batch_norm={hparams.batch_norm}, dropout_rate={hparams.dropout_rate}, "
-        f"bi_upsample={hparams.bi_upsample}"
-    )
-    print(f"data config: image_bands={image_bands}, normalization=Trujillo per-band, wind_mode={wind_mode}")
-    print("Using device:", device)
-
-    metrics = {name: {"count": 0, "dice": [], "iou": [], "fp": [], "predicted_oil_area": []}
-               for name in ("oil", "lookalike", "no_oil")}
+    metrics = {
+        name: {"count": 0, "dice": [], "iou": [], "precision": [], "recall": [], "f1": [], "fp": [], "predicted_oil_area": []}
+        for name in ("oil", "lookalike", "no_oil")
+    }
     if args.max_samples >= 0:
         tot_samples = min(len(dataset), args.max_samples)
     else:
@@ -163,6 +155,10 @@ def main():
                 raise ValueError("Manifest labels an image as oil but its mask is empty")
             bucket["dice"].append(float(dice_score_from_probs(probs, mask_cpu, threshold=args.threshold).item()))
             bucket["iou"].append(float(iou_score_from_probs(probs, mask_cpu, threshold=args.threshold).item()))
+            precision, recall, f1 = precision_recall_f1_from_probs(probs, mask_cpu, threshold=args.threshold)
+            bucket["precision"].append(float(precision.item()))
+            bucket["recall"].append(float(recall.item()))
+            bucket["f1"].append(float(f1.item()))
         else:
             if mask_cpu.sum() > 0:
                 raise ValueError(f"Manifest labels {class_name!r} image but its mask contains oil")
@@ -172,23 +168,39 @@ def main():
     summary = {"threshold": args.threshold, "num_samples": tot_samples, "by_class": {}}
     for class_name, bucket in metrics.items():
         result = {"count": bucket["count"]}
-        for metric in ("dice", "iou", "fp", "predicted_oil_area"):
+        for metric in ("dice", "iou", "precision", "recall", "f1", "fp", "predicted_oil_area"):
             values = bucket[metric]
             if values:
-                key = {"dice": "mean_dice", "iou": "mean_iou", "fp": "false_positive_image_rate",
-                       "predicted_oil_area": "mean_predicted_oil_area"}[metric]
+                key = {
+                    "dice": "mean_dice",
+                    "iou": "mean_iou",
+                    "precision": "mean_precision",
+                    "recall": "mean_recall",
+                    "f1": "mean_f1",
+                    "fp": "false_positive_image_rate",
+                    "predicted_oil_area": "mean_predicted_oil_area",
+                }[metric]
                 result[key] = sum(values) / len(values)
         summary["by_class"][class_name] = result
 
     with open(output_dir / "test_summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
+    oil = summary["by_class"]["oil"]
+    lookalike = summary["by_class"]["lookalike"]
+    no_oil = summary["by_class"]["no_oil"]
     print(
-        f"\n***\nTest Results:\n"
-        f"class metrics: {summary['by_class']}. "
-        f"({tot_samples} test samples)\n***\n"
+        f"test oil_dice={oil.get('mean_dice', float('nan')):.4f} "
+        f"oil_iou={oil.get('mean_iou', float('nan')):.4f} "
+        f"oil_precision={oil.get('mean_precision', float('nan')):.4f} "
+        f"oil_recall={oil.get('mean_recall', float('nan')):.4f} "
+        f"oil_f1={oil.get('mean_f1', float('nan')):.4f} "
+        f"lk_area={lookalike.get('mean_predicted_oil_area', float('nan')):.4f} "
+        f"lk_fp={lookalike.get('false_positive_image_rate', float('nan')):.4f} "
+        f"no_oil_area={no_oil.get('mean_predicted_oil_area', float('nan')):.4f} "
+        f"no_oil_fp={no_oil.get('false_positive_image_rate', float('nan')):.4f} "
+        f"n={tot_samples} wind={wind_mode}"
     )
-    print("=== Test finished ===")
 
 
 if __name__ == "__main__":

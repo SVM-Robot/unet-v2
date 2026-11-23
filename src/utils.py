@@ -75,6 +75,18 @@ def iou_score_from_probs(probs, targets, threshold: float = 0.5, eps: float = 1e
     return (intersection + eps) / (union + eps)
 
 
+def precision_recall_f1_from_probs(probs, targets, threshold: float = 0.5, eps: float = 1e-6):
+    preds = (probs > threshold).float()
+    targets = targets.float()
+    true_positive = (preds * targets).sum()
+    false_positive = (preds * (1.0 - targets)).sum()
+    false_negative = ((1.0 - preds) * targets).sum()
+    precision = (true_positive + eps) / (true_positive + false_positive + eps)
+    recall = (true_positive + eps) / (true_positive + false_negative + eps)
+    f1 = (2.0 * true_positive + eps) / (2.0 * true_positive + false_positive + false_negative + eps)
+    return precision, recall, f1
+
+
 
 def predict_full_image(model, image, device, crop_size=-1, overlap=0.0, wind=None):
     image = image.float()
