@@ -11,6 +11,7 @@ from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
 from src.lit_datamodule import OilSpillDataModule
 from src.lit_module import OilSpillLitModule
 from src.crop_sampling import CropSamplingConfig, load_crop_rows, select_training_crops
+from src.model import FILM_SITE_GROUPS
 from src.wind import WIND_MODES, WIND_NORMS, film_wind_dim, resolve_wind_mode
 
 
@@ -115,6 +116,7 @@ def parse_args():
     parser.add_argument("--wind-point-npz", type=str, default=None, help="Point u10/v10/speed file. Alone, this selects point_channels.")
     parser.add_argument("--wind-grid-npz", type=str, default=None, help="Grid u/v file for film_grid_flat and film_grid_cnn.")
     parser.add_argument("--wind-norm", choices=WIND_NORMS, default="normal", help="normal is z-score. scale divides by sqrt(mean(u^2+v^2)).")
+    parser.add_argument("--film-sites", choices=tuple(FILM_SITE_GROUPS), default="bottleneck", help="Where FiLM is applied. Ignored unless --wind-mode is a film mode.")
     return parser.parse_args()
 
 
@@ -176,7 +178,10 @@ def main():
     datamodule.setup()
 
     wind_dim = film_wind_dim(wind_mode, datamodule.wind_table)
-    print(f"setup wind={wind_mode} norm={args.wind_norm} dim={wind_dim} in_channels={datamodule.in_channels}")
+    print(
+        f"setup wind={wind_mode} norm={args.wind_norm} dim={wind_dim} "
+        f"film_sites={args.film_sites} in_channels={datamodule.in_channels}"
+    )
 
     model = OilSpillLitModule(
         in_channels=datamodule.in_channels,
@@ -193,6 +198,7 @@ def main():
         loss_type=args.loss,
         wind_mode=wind_mode,
         wind_dim=wind_dim,
+        film_sites=args.film_sites,
         wind_norm=args.wind_norm,
     )
 

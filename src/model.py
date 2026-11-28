@@ -65,6 +65,14 @@ class FiLM(nn.Module):
         return (1 + gamma) * features + beta
 
 
+FILM_SITE_GROUPS = {
+    "bottleneck": ("bottleneck",),
+    "encoder": ("enc1", "enc2", "enc3", "enc4"),
+    "decoder": ("dec4", "dec3", "dec2", "dec1"),
+    "encoder_decoder": ("enc1", "enc2", "enc3", "enc4", "dec4", "dec3", "dec2", "dec1"),
+    "all": ("enc1", "enc2", "enc3", "enc4", "bottleneck", "dec4", "dec3", "dec2", "dec1"),
+}
+
 class UNet4(nn.Module):
     def __init__(
         self, 
@@ -77,13 +85,33 @@ class UNet4(nn.Module):
         bi_upsample=False,
         wind_mode: str = "none",
         wind_dim: int = 0,
+        film_sites: str = "bottleneck",
     ):
         super().__init__()
         self.wind_mode = wind_mode
+        self.film_sites = film_sites
+        if film_sites not in FILM_SITE_GROUPS:
+            raise ValueError(f"Unsupported film_sites {film_sites!r}. Choose from {tuple(FILM_SITE_GROUPS)}")
+        self.film_layers = nn.ModuleDict()
         if wind_mode.startswith("film"):
             if wind_dim <= 0:
                 raise ValueError(f"{wind_mode} requires a positive wind_dim")
-            self.film = FiLM(wind_dim, base_channels * 16)
+            widths = {
+                "enc1": base_channels,
+                "enc2": base_channels * 2,
+                "enc3": base_channels * 4,
+                "enc4": base_channels * 8,
+                "bottleneck": base_channels * 16,
+                "dec4": base_channels * 8,
+                "dec3": base_channels * 4,
+                "dec2": base_channels * 2,
+                "dec1": base_channels,
+            }
+            self.film_layers = nn.ModuleDict({
+                name: FiLM(wind_dim, widths[name]) for name in FILM_SITE_GROUPS[film_sites]
+            })
+        elif film_sites != "bottleneck":
+            raise ValueError(f"film_sites={film_sites!r} requires a film wind_mode")
         if wind_mode == "film_grid_cnn":
             self.wind_encoder = nn.Sequential(
                 nn.Conv2d(2, 16, kernel_size=3, padding=1),
@@ -143,56 +171,54 @@ class UNet4(nn.Module):
             return self.wind_encoder(wind)
         return wind
 
-    # keep this here for now
-    def _modulate(self, index: int, features: torch.Tensor, wind: torch.Tensor | None) -> torch.Tensor:
-        if wind is None:
+    def _film(self, name: str, features: torch.Tensor, wind: torch.Tensor | None) -> torch.Tensor:
+        if wind is None or name not in self.film_layers:
             return features
-        return self.films[index](features, wind)
+        return self.film_layers[name](features, wind)
 
     def forward(self, x, wind: torch.Tensor | None = None):
         if self.wind_mode.startswith("film"):
             if wind is None:
                 raise ValueError(f"{self.wind_mode} requires a wind tensor")
             wind = self._condition(wind)
-        skip1 = self.enc1(x)
+        skip1 = self._film("enc1", self.enc1(x), wind)
         x = self.pool1(skip1)
         x = self.dropout1(x)
 
-        skip2 = self.enc2(x)
+        skip2 = self._film("enc2", self.enc2(x), wind)
         x = self.pool2(skip2)
         x = self.dropout2(x)
         
-        skip3 = self.enc3(x)
+        skip3 = self._film("enc3", self.enc3(x), wind)
         x = self.pool3(skip3)
         x = self.dropout3(x)
 
-        skip4 = self.enc4(x)
+        skip4 = self._film("enc4", self.enc4(x), wind)
         x = self.pool4(skip4)
         x = self.dropout4(x)
         
         x = self.bottleneck(x)
         x = self.dropout5(x)
-        if wind is not None:
-            x = self.film(x, wind)
+        x = self._film("bottleneck", x, wind)
 
         x = self.up4(x)
         x = torch.cat([x, skip4], dim=1)
         x = self.dropout6(x)
-        x = self.dec4(x)
+        x = self._film("dec4", self.dec4(x), wind)
 
         x = self.up3(x)
         x = torch.cat([x, skip3], dim=1)
         x = self.dropout7(x)
-        x = self.dec3(x)
+        x = self._film("dec3", self.dec3(x), wind)
 
         x = self.up2(x)
         x = torch.cat([x, skip2], dim=1)
         x = self.dropout8(x)
-        x = self.dec2(x)
+        x = self._film("dec2", self.dec2(x), wind)
 
         x = self.up1(x)
         x = torch.cat([x, skip1], dim=1)
         x = self.dropout9(x)
-        x = self.dec1(x)
+        x = self._film("dec1", self.dec1(x), wind)
 
         return self.out_conv(x)

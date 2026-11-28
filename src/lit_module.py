@@ -35,6 +35,7 @@ class OilSpillLitModule(LightningModule):
         loss_type: str = "bce",
         wind_mode: str = "none",
         wind_dim: int = 0,
+        film_sites: str = "bottleneck",
         wind_norm: str = "normal",
         wind_mean: list[float] | None = None,
         wind_std: list[float] | None = None,
@@ -59,6 +60,7 @@ class OilSpillLitModule(LightningModule):
             bi_upsample=bi_upsample,
             wind_mode=wind_mode if wind_mode.startswith("film") else "none",
             wind_dim=wind_dim,
+            film_sites=film_sites,
         )
 
         # Moves with the module to the correct device automatically.
