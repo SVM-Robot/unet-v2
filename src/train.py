@@ -119,6 +119,7 @@ def parse_args():
     parser.add_argument("--wind-grid-npz", type=str, default=None, help="Grid u/v file for film_grid_flat, film_grid_cnn, and film_grid_stats.")
     parser.add_argument("--wind-norm", choices=WIND_NORMS, default="normal", help="normal is z-score. scale divides by sqrt(mean(u^2+v^2)).")
     parser.add_argument("--film-sites", choices=tuple(FILM_SITE_GROUPS), default="bottleneck", help="Where FiLM is applied. Ignored unless --wind-mode is a film mode.")
+    parser.add_argument("--film-before-relu", action="store_true", default=False, help="Apply bottleneck FiLM after the last BatchNorm and before the last ReLU.")
     return parser.parse_args()
 
 
@@ -182,7 +183,7 @@ def main():
     wind_dim = film_wind_dim(wind_mode, datamodule.wind_table)
     print(
         f"setup wind={wind_mode} norm={args.wind_norm} dim={wind_dim} "
-        f"film_sites={args.film_sites} in_channels={datamodule.in_channels}"
+        f"film_sites={args.film_sites} film_before_relu={args.film_before_relu} in_channels={datamodule.in_channels}"
     )
 
     model = OilSpillLitModule(
@@ -204,6 +205,7 @@ def main():
         wind_norm=args.wind_norm,
         empty_loss_weight=args.empty_loss_weight,
         lk_score_weight=args.lk_score_weight,
+        film_before_relu=args.film_before_relu,
     )
 
     callbacks = [

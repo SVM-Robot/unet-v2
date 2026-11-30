@@ -41,6 +41,7 @@ class OilSpillLitModule(LightningModule):
         wind_std: list[float] | None = None,
         empty_loss_weight: float = 1.0,
         lk_score_weight: float = 1.0,
+        film_before_relu: bool = False,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -63,6 +64,7 @@ class OilSpillLitModule(LightningModule):
             wind_mode=wind_mode if wind_mode.startswith("film") else "none",
             wind_dim=wind_dim,
             film_sites=film_sites,
+            film_before_relu=film_before_relu,
         )
 
         # Moves with the module to the correct device automatically.

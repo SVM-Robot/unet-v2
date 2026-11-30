@@ -18,6 +18,24 @@ class DoubleConv(nn.Module):
         return self.block(x)
 
 
+class BottleneckStem(nn.Module):
+    """Bottleneck convolutions stopped before the last ReLU, so FiLM can modulate the BatchNorm output."""
+
+    def __init__(self, in_channels: int, out_channels: int, batch_norm=False):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(out_channels) if batch_norm else nn.Identity(),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(out_channels) if batch_norm else nn.Identity(),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        return self.relu(self.block(x))
+
+
 class BilinearUp(nn.Module):
     def __init__(self, in_channels: int, out_channels: int):
         super().__init__()
@@ -86,10 +104,12 @@ class UNet4(nn.Module):
         wind_mode: str = "none",
         wind_dim: int = 0,
         film_sites: str = "bottleneck",
+        film_before_relu: bool = False,
     ):
         super().__init__()
         self.wind_mode = wind_mode
         self.film_sites = film_sites
+        self.film_before_relu = bool(film_before_relu) and wind_mode.startswith("film")
         if film_sites not in FILM_SITE_GROUPS:
             raise ValueError(f"Unsupported film_sites {film_sites!r}. Choose from {tuple(FILM_SITE_GROUPS)}")
         self.film_layers = nn.ModuleDict()
@@ -141,8 +161,9 @@ class UNet4(nn.Module):
         self.pool4 = nn.MaxPool2d(2)
         self.dropout4 = nn.Dropout2d(dropout_rate)
 
-        # Bottleneck
-        self.bottleneck = DoubleConv(base_channels * 8, base_channels * 16, batch_norm=batch_norm)
+        # Bottleneck. The pre-ReLU variant is a separate module so existing checkpoints keep their Sequential keys.
+        bottleneck_cls = BottleneckStem if self.film_before_relu else DoubleConv
+        self.bottleneck = bottleneck_cls(base_channels * 8, base_channels * 16, batch_norm=batch_norm)
         self.dropout5 = nn.Dropout2d(dropout_rate)
 
         # 4 decoding levels
@@ -197,9 +218,15 @@ class UNet4(nn.Module):
         x = self.pool4(skip4)
         x = self.dropout4(x)
         
-        x = self.bottleneck(x)
-        x = self.dropout5(x)
-        x = self._film("bottleneck", x, wind)
+        if self.film_before_relu:
+            x = self.bottleneck.block(x)
+            x = self._film("bottleneck", x, wind)
+            x = self.bottleneck.relu(x)
+            x = self.dropout5(x)
+        else:
+            x = self.bottleneck(x)
+            x = self.dropout5(x)
+            x = self._film("bottleneck", x, wind)
 
         x = self.up4(x)
         x = torch.cat([x, skip4], dim=1)
