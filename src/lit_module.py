@@ -39,6 +39,8 @@ class OilSpillLitModule(LightningModule):
         wind_norm: str = "normal",
         wind_mean: list[float] | None = None,
         wind_std: list[float] | None = None,
+        empty_loss_weight: float = 1.0,
+        lk_score_weight: float = 1.0,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -88,15 +90,30 @@ class OilSpillLitModule(LightningModule):
         return self.model(x)
 
     def _compute_loss(self, logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        bce = self.criterion(logits, y)
+        bce_per_pixel = F.binary_cross_entropy_with_logits(
+            logits, y, pos_weight=self.pos_weight, reduction="none"
+        )
+        bce_per_sample = bce_per_pixel.mean(dim=(1, 2, 3))
         if self.hparams.loss_type == "bce":
-            return bce
+            return bce_per_sample.mean()
         if self.hparams.loss_type == "bce_dice":
             probs = torch.sigmoid(logits)
-            intersection = (probs * y).sum()
-            denom = probs.sum() + y.sum()
-            soft_dice = (2.0 * intersection + 1.0) / (denom + 1.0)
-            return 0.5 * bce + 0.5 * (1.0 - soft_dice)
+            has_oil = y.sum(dim=(1, 2, 3)) > 0
+            loss_per_sample = torch.empty_like(bce_per_sample)
+            if has_oil.any():
+                p_pos = probs[has_oil]
+                y_pos = y[has_oil]
+                intersection = (p_pos * y_pos).sum(dim=(1, 2, 3))
+                denom = p_pos.sum(dim=(1, 2, 3)) + y_pos.sum(dim=(1, 2, 3))
+                soft_dice = (2.0 * intersection + 1.0) / (denom + 1.0)
+                loss_per_sample[has_oil] = (
+                    0.5 * bce_per_sample[has_oil] + 0.5 * (1.0 - soft_dice)
+                )
+            if (~has_oil).any():
+                loss_per_sample[~has_oil] = (
+                    self.hparams.empty_loss_weight * bce_per_sample[~has_oil]
+                )
+            return loss_per_sample.mean()
         raise ValueError(f"Unknown loss_type {self.hparams.loss_type!r}")
 
     def _loss_from_probs(self, probs: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -108,10 +125,12 @@ class OilSpillLitModule(LightningModule):
         if self.hparams.loss_type == "bce":
             return bce
         if self.hparams.loss_type == "bce_dice":
-            intersection = (probs * target).sum()
-            denom = probs.sum() + target.sum()
-            soft_dice = (2.0 * intersection + 1.0) / (denom + 1.0)
-            return 0.5 * bce + 0.5 * (1.0 - soft_dice)
+            if target.sum() > 0:
+                intersection = (probs * target).sum()
+                denom = probs.sum() + target.sum()
+                soft_dice = (2.0 * intersection + 1.0) / (denom + 1.0)
+                return 0.5 * bce + 0.5 * (1.0 - soft_dice)
+            return self.hparams.empty_loss_weight * bce
         raise ValueError(f"Unknown loss_type {self.hparams.loss_type!r}")
 
     def _shared_step(self, batch):
@@ -212,7 +231,7 @@ class OilSpillLitModule(LightningModule):
         lk_area = self._mean_metric(self._val_lk_area)
         no_oil_area = self._mean_metric(self._val_no_oil_area)
 
-        val_score = oil_dice - lk_area
+        val_score = oil_dice - self.hparams.lk_score_weight * lk_area
         self.last_val_metrics = {
             "val_loss": float(val_loss),
             "oil_dice": float(oil_dice),
@@ -252,7 +271,7 @@ class OilSpillLitModule(LightningModule):
 
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer,
-            mode="min",
+            mode="max",
             factor=0.5,
             patience=3,
         )
@@ -260,6 +279,6 @@ class OilSpillLitModule(LightningModule):
             "optimizer": optimizer,
             "lr_scheduler": {
                 "scheduler": scheduler,
-                "monitor": "val_loss",
+                "monitor": "val_score",
             },
         }

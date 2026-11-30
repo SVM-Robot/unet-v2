@@ -87,6 +87,14 @@ def precision_recall_f1_from_probs(probs, targets, threshold: float = 0.5, eps: 
     return precision, recall, f1
 
 
+def _tile_starts(size: int, crop_size: int, stride: int) -> list[int]:
+    if size <= crop_size:
+        return [0]
+    starts = list(range(0, size - crop_size, stride))
+    if not starts or starts[-1] != size - crop_size:
+        starts.append(size - crop_size)
+    return starts
+
 
 def predict_full_image(model, image, device, crop_size=-1, overlap=0.0, wind=None):
     image = image.float()
@@ -108,36 +116,30 @@ def predict_full_image(model, image, device, crop_size=-1, overlap=0.0, wind=Non
     h, w = image.shape[1], image.shape[2]
     stride = max(1, int(round(crop_size * (1.0 - overlap))))
 
-    pad_h = max(0, (math.ceil(h / stride) * stride) - h)
-    pad_w = max(0, (math.ceil(w / stride) * stride) - w)
+    # Only pad if an image is smaller than crop_size (replicate avoids flat 0.0 artifacts).
+    pad_h = max(0, crop_size - h)
+    pad_w = max(0, crop_size - w)
+    if pad_h > 0 or pad_w > 0:
+        padded = F.pad(image.unsqueeze(0), (0, pad_w, 0, pad_h), mode="replicate").squeeze(0)
+    else:
+        padded = image
 
-    padded = F.pad(image.unsqueeze(0), (0, pad_w, 0, pad_h)).squeeze(0)
     padded_h, padded_w = padded.shape[1], padded.shape[2]
+    tops = _tile_starts(padded_h, crop_size, stride)
+    lefts = _tile_starts(padded_w, crop_size, stride)
 
     full_probs = torch.zeros((h, w), dtype=torch.float32)
     counts = torch.zeros((h, w), dtype=torch.float32)
 
-    for top in range(0, padded_h, stride):
-        for left in range(0, padded_w, stride):
+    for top in tops:
+        for left in lefts:
             patch = padded[:, top : top + crop_size, left : left + crop_size]
-
-            if patch.shape[1] < crop_size or patch.shape[2] < crop_size:
-                patch = F.pad(
-                    patch,
-                    (0, crop_size - patch.shape[2], 0, crop_size - patch.shape[1]),
-                )
-
             logits = logits_of(patch)
             probs = torch.sigmoid(logits)[0, 0].cpu()
 
             valid_h = min(crop_size, h - top)
             valid_w = min(crop_size, w - left)
-
-            if valid_h <= 0 or valid_w <= 0:
-                continue
-
             full_probs[top : top + valid_h, left : left + valid_w] += probs[:valid_h, :valid_w]
             counts[top : top + valid_h, left : left + valid_w] += 1.0
 
-    full_probs = full_probs / counts.clamp_min(1.0)
-    return full_probs
+    return full_probs / counts.clamp_min(1.0)

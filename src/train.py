@@ -60,10 +60,10 @@ class EpochPrinter(Callback):
         )
 
     def on_fit_end(self, trainer, pl_module):
-        valid = [row for row in self.rows if row["val_loss"] == row["val_loss"]]
+        valid = [row for row in self.rows if row["val_score"] == row["val_score"]]
         if not valid:
             return
-        best = min(valid, key=lambda row: row["val_loss"])
+        best = max(valid, key=lambda row: row["val_score"])
         print(
             f"best epoch={best['epoch']:03d} "
             f"train_loss={best['train_loss']:.4f} "
@@ -105,6 +105,8 @@ def parse_args():
     parser.add_argument("--device", type=str, default=None, help="Device to use for training (e.g., 'cuda', 'cpu', 'mps'). If not specified, will use 'cuda' if available, otherwise 'cpu'.")
     parser.add_argument("--lwc", type=float, default=1.0)
     parser.add_argument("--loss", choices=["bce", "bce_dice"], default="bce")
+    parser.add_argument("--empty-loss-weight", type=float, default=1.0, help="BCE weight on empty masks under bce_dice.")
+    parser.add_argument("--lk-score-weight", type=float, default=1.0, help="Lookalike area penalty lambda in val_score = oil_dice - lambda * lk_area.")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--batch-norm", action="store_true", default=False)
     parser.add_argument("--dropout-rate", type=float, default=0.0)
@@ -114,7 +116,7 @@ def parse_args():
     parser.add_argument("--crop-cache-dir", type=str, default=None, help="Pre-extracted .npy crops. Omit to read GeoTIFF windows.")
     parser.add_argument("--wind-mode", choices=WIND_MODES, default="none")
     parser.add_argument("--wind-point-npz", type=str, default=None, help="Point u10/v10/speed file. Alone, this selects point_channels.")
-    parser.add_argument("--wind-grid-npz", type=str, default=None, help="Grid u/v file for film_grid_flat and film_grid_cnn.")
+    parser.add_argument("--wind-grid-npz", type=str, default=None, help="Grid u/v file for film_grid_flat, film_grid_cnn, and film_grid_stats.")
     parser.add_argument("--wind-norm", choices=WIND_NORMS, default="normal", help="normal is z-score. scale divides by sqrt(mean(u^2+v^2)).")
     parser.add_argument("--film-sites", choices=tuple(FILM_SITE_GROUPS), default="bottleneck", help="Where FiLM is applied. Ignored unless --wind-mode is a film mode.")
     return parser.parse_args()
@@ -200,14 +202,16 @@ def main():
         wind_dim=wind_dim,
         film_sites=args.film_sites,
         wind_norm=args.wind_norm,
+        empty_loss_weight=args.empty_loss_weight,
+        lk_score_weight=args.lk_score_weight,
     )
 
     callbacks = [
         ModelCheckpoint(
             dirpath=output_dir,
             filename="best",
-            monitor="val_loss",
-            mode="min",
+            monitor="val_score",
+            mode="max",
             save_top_k=1,
             save_last=True,
             enable_version_counter=False,
@@ -217,8 +221,8 @@ def main():
     if args.early_stopping:
         callbacks.append(
             EarlyStopping(
-                monitor="val_loss",
-                mode="min",
+                monitor="val_score",
+                mode="max",
                 patience=10,
             )
         )

@@ -12,8 +12,9 @@ WIND_MODES = (
     "film_uvw",
     "film_grid_flat",
     "film_grid_cnn",
+    "film_grid_stats",
 )
-FILM_GRID_MODES = ("film_grid_flat", "film_grid_cnn")
+FILM_GRID_MODES = ("film_grid_flat", "film_grid_cnn", "film_grid_stats")
 WIND_NORMS = ("normal", "scale")
 CNN_WIND_DIM = 64
 
@@ -52,7 +53,8 @@ def open_wind_table(
     if mode in FILM_GRID_MODES:
         if not grid_npz or not point_npz:
             raise ValueError(f"{mode} requires --wind-grid-npz and --wind-point-npz")
-        return WindTable(grid_npz, features="grid", split_npz=point_npz, norm=norm)
+        features = "grid_stats" if mode == "film_grid_stats" else "grid"
+        return WindTable(grid_npz, features=features, split_npz=point_npz, norm=norm)
     raise ValueError(f"Unsupported wind_mode {mode!r}")
 
 
@@ -61,6 +63,8 @@ def film_wind_dim(mode: str, table: "WindTable | None") -> int:
         return 2
     if mode == "film_uvw":
         return 3
+    if mode == "film_grid_stats":
+        return table.channels
     if mode == "film_grid_flat":
         return table.channels * table.grid_size * table.grid_size
     if mode == "film_grid_cnn":
@@ -78,7 +82,7 @@ class WindTable:
         split_npz: str | Path | None = None,
         norm: str = "normal",
     ):
-        if features not in {"uv", "uvw", "grid"}:
+        if features not in {"uv", "uvw", "grid", "grid_stats"}:
             raise ValueError(f"Unsupported wind features {features!r}")
         if norm not in WIND_NORMS:
             raise ValueError(f"Unsupported wind norm {norm!r}. Choose from {WIND_NORMS}")
@@ -86,7 +90,7 @@ class WindTable:
         self.norm = norm
         self.grid_size = 0
         self.channels = 2
-        wind = np.load(path, allow_pickle=features == "grid")
+        wind = np.load(path, allow_pickle=features in {"grid", "grid_stats"})
         sample_id = wind["sample_id"].astype(str)
         if len(sample_id) != len(set(sample_id)):
             raise ValueError(f"Wind file {path} has duplicate sample_id values")
@@ -147,6 +151,35 @@ class WindTable:
         if grids.shape[-2] != self.grid_size:
             raise ValueError(f"Expected a square wind grid, got {grids.shape}")
         train_grids = grids[train]
+        if features == "grid_stats":
+            u = grids[:, 0]
+            v = grids[:, 1]
+            speed = np.hypot(u, v)
+            c = self.grid_size // 2
+            grad_y, grad_x = np.gradient(speed, axis=(1, 2))
+            speed_grad_mean = np.hypot(grad_y, grad_x).mean(axis=(1, 2))
+            raw = np.stack(
+                [
+                    u[:, c, c],
+                    v[:, c, c],
+                    speed[:, c, c],
+                    speed.min(axis=(1, 2)),
+                    speed.std(axis=(1, 2)),
+                    speed_grad_mean,
+                ],
+                axis=1,
+            ).astype(np.float32)
+            self.channels = raw.shape[1]
+            if norm == "normal":
+                self.mean = raw[train].mean(axis=0).astype(np.float32)
+                self.std = raw[train].std(axis=0).astype(np.float32)
+            else:
+                scale = _rms_scale(train_grids[:, 0], train_grids[:, 1])
+                self.mean = np.zeros(self.channels, dtype=np.float32)
+                self.std = np.full(self.channels, scale, dtype=np.float32)
+            self._values = (raw - self.mean) / (self.std + np.float32(1e-6))
+            return
+
         if norm == "normal":
             self.mean = train_grids.mean(axis=(0, 2, 3)).astype(np.float32)
             self.std = train_grids.std(axis=(0, 2, 3)).astype(np.float32)
