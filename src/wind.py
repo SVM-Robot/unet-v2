@@ -39,22 +39,23 @@ def open_wind_table(
     point_npz: str | None,
     grid_npz: str | None,
     norm: str = "normal",
+    train_ids: set[str] | None = None,
 ) -> "WindTable | None":
     if mode == "none":
         return None
     if mode in ("point_channels", "film_uv"):
         if not point_npz:
             raise ValueError(f"{mode} requires --wind-point-npz")
-        return WindTable(point_npz, features="uv", norm=norm)
+        return WindTable(point_npz, features="uv", norm=norm, train_ids=train_ids)
     if mode == "film_uvw":
         if not point_npz:
             raise ValueError("film_uvw requires --wind-point-npz")
-        return WindTable(point_npz, features="uvw", norm=norm)
+        return WindTable(point_npz, features="uvw", norm=norm, train_ids=train_ids)
     if mode in FILM_GRID_MODES:
         if not grid_npz or not point_npz:
             raise ValueError(f"{mode} requires --wind-grid-npz and --wind-point-npz")
         features = "grid_stats" if mode == "film_grid_stats" else "grid"
-        return WindTable(grid_npz, features=features, split_npz=point_npz, norm=norm)
+        return WindTable(grid_npz, features=features, split_npz=point_npz, norm=norm, train_ids=train_ids)
     raise ValueError(f"Unsupported wind_mode {mode!r}")
 
 
@@ -81,6 +82,7 @@ class WindTable:
         features: str = "uv",
         split_npz: str | Path | None = None,
         norm: str = "normal",
+        train_ids: set[str] | None = None,
     ):
         if features not in {"uv", "uvw", "grid", "grid_stats"}:
             raise ValueError(f"Unsupported wind features {features!r}")
@@ -103,11 +105,7 @@ class WindTable:
             u = np.asarray(wind["u10"], dtype=np.float32)
             v = np.asarray(wind["v10"], dtype=np.float32)
             if norm == "scale" or features == "uvw":
-                if "split" not in wind.files:
-                    raise ValueError(f"Wind file {path} needs split to normalize wind")
-                train = wind["split"].astype(str) == "train"
-                if not train.any():
-                    raise ValueError(f"Wind file {path} has no train rows")
+                train = _train_mask(sample_id, wind, train_ids, path)
             if features == "uv":
                 raw = np.stack([u, v], axis=1)
                 if norm == "normal":
@@ -140,13 +138,7 @@ class WindTable:
         if np.isnan(grids).any():
             raise ValueError(f"Wind file {path} contains NaN values")
         split = np.load(split_npz)
-        split_by_id = dict(zip(split["sample_id"].astype(str), split["split"].astype(str)))
-        try:
-            train = np.array([split_by_id[sample] == "train" for sample in sample_id])
-        except KeyError as exc:
-            raise KeyError(f"Grid sample_id {exc} is missing from {split_npz}") from None
-        if not train.any():
-            raise ValueError(f"No train rows found for grid file {path}")
+        train = _train_mask(sample_id, split, train_ids, path)
         self.grid_size = int(grids.shape[-1])
         if grids.shape[-2] != self.grid_size:
             raise ValueError(f"Expected a square wind grid, got {grids.shape}")
@@ -195,6 +187,19 @@ class WindTable:
         except KeyError:
             raise KeyError(f"No wind row for sample_id {sample_id!r}") from None
         return self._values[index].astype(np.float32, copy=False)
+
+
+def _train_mask(sample_id: np.ndarray, wind, train_ids: set[str] | None, path) -> np.ndarray:
+    """Rows used to fit wind scale. Fold manifests pass their own train ids."""
+    if train_ids is not None:
+        mask = np.array([sample in train_ids for sample in sample_id.astype(str)])
+    else:
+        if "split" not in wind.files:
+            raise ValueError(f"Wind file {path} needs split to normalize wind")
+        mask = wind["split"].astype(str) == "train"
+    if not mask.any():
+        raise ValueError(f"No train rows found for wind file {path}")
+    return mask
 
 
 def _rms_scale(u: np.ndarray, v: np.ndarray) -> np.float32:

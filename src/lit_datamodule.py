@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 
 from src.crop_sampling import CropSamplingConfig
 from src.data import CropManifestDataset, OilSpillDataset, load_manifest_pairs
+from src.folds import train_sample_ids
 from src.wind import open_wind_table
 
 
@@ -44,7 +45,9 @@ class OilSpillDataModule(LightningDataModule):
         self.crop_cache_dir = crop_cache_dir
         self.wind_mode = wind_mode
         self.wind_norm = wind_norm
-        self.wind_table = open_wind_table(wind_mode, wind_point_npz, wind_grid_npz, wind_norm)
+        self.wind_table = open_wind_table(
+            wind_mode, wind_point_npz, wind_grid_npz, wind_norm, train_ids=train_sample_ids(manifest_csv)
+        )
         self.val_pairs = None
         self.test_pairs = None
         self.in_channels: Optional[int] = None
